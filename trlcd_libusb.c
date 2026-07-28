@@ -471,33 +471,56 @@ static int read_file_u64(const char *path, unsigned long long *out){
 }
 static int get_cpu_temp_c(float *out_c){
     long long best=-1;
-    
-    // First try hwmon sensors (prefer k10temp for AMD CPUs)
-    for(int h=0;h<16;h++)for(int t=1;t<=8;t++){ 
-        char p[160]; 
-        snprintf(p,sizeof p,"/sys/class/hwmon/hwmon%d/temp%d_input",h,t);
-        long long v; 
-        if(read_file_ll(p,&v)==0){ 
-            if(v>1000) v=v/1000; // Convert millidegrees to degrees
-            if(v>best) best=v; 
-        } 
-    }
-    
-    // Fallback to thermal zones if no hwmon sensors found
-    if(best < 0) {
-        for(int i=0;i<32;i++){ 
-            char p[128]; 
-            snprintf(p,sizeof p,"/sys/class/thermal/thermal_zone%d/temp",i);
-            long long v; 
-            if(read_file_ll(p,&v)==0){ 
-                if(v>1000) v=v/100; // Convert centidegrees to degrees
-                if(v>best) best=v; 
-            } 
+
+    // Only read from the chip actually named "k10temp" (AMD) or "coretemp" (Intel).
+    // Scanning every hwmon device picks up unrelated/bogus sensors (e.g. some
+    // asus_wmi_sensors channels report garbage on unpopulated headers).
+    for(int h=0; h<16; h++){
+        char namep[160];
+        snprintf(namep,sizeof namep,"/sys/class/hwmon/hwmon%d/name",h);
+        FILE *nf=fopen(namep,"r");
+        if(!nf) continue;
+        char nm[64]={0};
+        if(!fgets(nm,sizeof nm,nf)){ fclose(nf); continue; }
+        fclose(nf);
+        for(char *p=nm;*p;p++) if(*p=='\n'||*p=='\r') *p=0;
+
+        if(strcasecmp(nm,"k10temp")!=0 && strcasecmp(nm,"coretemp")!=0) continue;
+
+        // Prefer the "Tctl" label if present (AMD's standard control temp);
+        // otherwise fall back to the max across this chip's temp inputs only.
+        for(int t=1;t<=8;t++){
+            char p[160], lp[160];
+            snprintf(p,sizeof p,"/sys/class/hwmon/hwmon%d/temp%d_input",h,t);
+            snprintf(lp,sizeof lp,"/sys/class/hwmon/hwmon%d/temp%d_label",h,t);
+            long long v;
+            if(read_file_ll(p,&v)!=0) continue;
+            if(v>1000) v=v/1000;
+
+            char lbl[32]={0};
+            FILE *lf=fopen(lp,"r");
+            if(lf){ if(fgets(lbl,sizeof lbl,lf)) { for(char *q=lbl;*q;q++) if(*q=='\n'||*q=='\r') *q=0; } fclose(lf); }
+
+            if(!strcasecmp(lbl,"Tctl")){ best=v; break; } // exact match, stop here
+            if(v>best) best=v;
         }
     }
-    
-    if(best<0) return -1; 
-    *out_c = best; 
+
+    // Fallback: original broad scan, only if no k10temp/coretemp chip was found at all
+    if(best<0){
+        for(int h=0;h<16;h++)for(int t=1;t<=8;t++){
+            char p[160];
+            snprintf(p,sizeof p,"/sys/class/hwmon/hwmon%d/temp%d_input",h,t);
+            long long v;
+            if(read_file_ll(p,&v)==0){
+                if(v>1000) v=v/1000;
+                if(v>best) best=v;
+            }
+        }
+    }
+
+    if(best<0) return -1;
+    *out_c = best;
     return 0;
 }
 static int read_cpu_totals(uint64_t *idle, uint64_t *total){
